@@ -50,6 +50,7 @@ func main() {
 		filePath    = flag.String("file", "", "Local file path to upload (required)")
 		region      = flag.String("region", "", "AWS region (required if not set in env/config)")
 		contentType = flag.String("content-type", "", "Optional content type")
+		singlePart  = flag.Bool("single-part", false, "Upload with single PutObject request (max 5 GiB)")
 		endpointURL = flag.String("endpoint-url", "", "Optional custom S3 endpoint URL (e.g. http://localhost:4566)")
 		pathStyle   = flag.Bool("force-path-style", false, "Use path-style S3 addressing (recommended for custom endpoints)")
 		profile     = flag.String("profile", "", "Optional AWS shared config profile")
@@ -91,8 +92,14 @@ func main() {
 		SecretKey:    *secretKey,
 		SessionTok:   *sessionTok,
 	}
-	if err := svc.PutObject(ctx, *key, file, *contentType); err != nil {
-		log.Fatalf("%v", err)
+	if *singlePart {
+		if err := svc.PutObjectSinglePart(ctx, *key, file, *contentType); err != nil {
+			log.Fatalf("%v", err)
+		}
+	} else {
+		if err := svc.PutObject(ctx, *key, file, *contentType); err != nil {
+			log.Fatalf("%v", err)
+		}
 	}
 	fmt.Printf("Uploaded %q to s3://%s/%s\n", *filePath, *bucket, *key)
 }
@@ -174,6 +181,53 @@ func (s *service) PutObject(ctx context.Context, key string, reader io.ReadSeeke
 		return fmt.Errorf("failed to put object: %v error: %v", key, parseAwsError(err))
 	}
 	return nil
+}
+
+func (s *service) PutObjectSinglePart(ctx context.Context, key string, reader io.ReadSeeker, contentType string) error {
+	const singlePartMaxSize = int64(5 * 1024 * 1024 * 1024)
+
+	svc, err := s.newInstance(ctx, true)
+	if err != nil {
+		return err
+	}
+	size, err := readerSize(reader)
+	if err != nil {
+		return err
+	}
+	if size > singlePartMaxSize {
+		return fmt.Errorf("single-part upload supports up to 5 GiB, file is %d bytes", size)
+	}
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("failed to seek reader to start: %v", err)
+	}
+
+	params := &s3.PutObjectInput{
+		Bucket: aws.String(s.Bucket),
+		Key:    aws.String(key),
+		Body:   reader,
+	}
+	if contentType != "" {
+		params.ContentType = aws.String(contentType)
+	}
+	if _, err := svc.PutObject(ctx, params); err != nil {
+		return fmt.Errorf("failed to put object (single-part): %v error: %v", key, parseAwsError(err))
+	}
+	return nil
+}
+
+func readerSize(r io.ReadSeeker) (int64, error) {
+	cur, err := r.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get current reader position: %v", err)
+	}
+	end, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, fmt.Errorf("failed to seek reader to end: %v", err)
+	}
+	if _, err := r.Seek(cur, io.SeekStart); err != nil {
+		return 0, fmt.Errorf("failed to restore reader position: %v", err)
+	}
+	return end, nil
 }
 
 func parseAwsError(err error) error {
